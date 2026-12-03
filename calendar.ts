@@ -13,7 +13,8 @@ import { authorEvent, defaultAddress, bindCalendar, identityForCalendar, isLoamB
 import { parseInvite, buildInvite, cleanInviteLink, parseQuery, b64urlDecode, newTicket, invitePayload, claimPayload, ticketAddress } from "./invite-link";
 import * as sstat from "./syncstatus";
 import * as sync from "./scala-sync";
-import { buildInitial, respond } from "./catchup";
+import { buildInitial, respond, isRoot } from "./catchup";
+import { Pacer, Recent } from "./pace";
 import { open as cryptoOpen } from "./crypto";
 import { verifyEvent, isSigned } from "./identity";
 import * as snapshot from "./snapshot";
@@ -60,7 +61,15 @@ async function mkEvent(type: string, payload: any, calId?: string): Promise<Even
 // anyway (see serveLog / sendSyncReq), so this is only a hint, not the delivery guarantee.
 const pendingSend = new Set<string>();
 const lastServeLog = new Map<string, number>();   // calId -> last whole-log serve (ms)
-const lastFpAnswer = new Map<string, number>();   // calId|peer -> last fingerprint answer (ms)
+const lastFpAnswer = new Map<string, number>();   // calId|peer -> last ROOT fingerprint answer (ms)
+// Paced catch-up (loam-sync ADR 0021): under RLN every publish comes out of one per-device budget, so
+// a calendar opens a round when its Pacer (Trickle) says so, not on a fixed timer. Recent dedupes the
+// ids we ask for / serve when several peers answer one round.
+const paces = new Map<string, Pacer>();
+const asked = new Map<string, Recent>();
+const served = new Map<string, Recent>();
+function paceOf(calId: string): Pacer { let p = paces.get(calId); if (!p) { p = new Pacer(); paces.set(calId, p); } return p; }
+function recentOf(m: Map<string, Recent>, calId: string): Recent { let r = m.get(calId); if (!r) { r = new Recent(); m.set(calId, r); } return r; }
 export function pendingEventIds(): string[] { return [...pendingSend]; }
 
 // Local-FIRST: persist to disk (the durable source of truth) and return immediately so the UI
@@ -69,6 +78,7 @@ export function pendingEventIds(): string[] { return [...pendingSend]; }
 // this send; this send is just the fast path.
 async function publishAndApply(calId: string, e: Event): Promise<void> {
   await store.appendEvent(calId, e);
+  if (e.type !== ET.SYNC_REQ) paceOf(calId).changed(Date.now());
   const pid = (e.type === ET.EVENT_PUT && e.payload && e.payload.id) ? String(e.payload.id) : null;
   if (pid) pendingSend.add(pid);   // flag the visible event as not-yet-sent
   void sync.sendEvent(calId, JSON.stringify(eventToJson(e)))
@@ -113,12 +123,11 @@ async function sendSyncReq(calId: string, force = false): Promise<boolean> {
   catch { return false; }
 }
 
-// Fast follow-up while a catch-up is making progress. Without it the phone asks once at join (and at
-// 0/9/24 s) and then only every 45 s, so one reply lost on the phone's light (filter/lightpush)
-// connection stalls the catch-up for up to 45 s, and a history that takes several rounds trickles in
-// over minutes. Instead: whenever a round brings in new events (or we just asked for missing ones),
-// ask again a few seconds later. A round that brings nothing schedules nothing, so it stops by
-// itself once converged. Desktops and the hub answer every fingerprint (no throttle there).
+// Fast follow-up while we know we are behind: after we asked a peer for missing events, ask again a
+// few seconds later, so one reply lost on the phone's light (filter/lightpush) connection doesn't
+// stall the catch-up until the next paced round. Only a `need` schedules it (not every ingested
+// event — under RLN that would cost a root fingerprint per live message), so it stops by itself
+// once converged.
 const FOLLOW_UP_MS = 4000;
 const followUpTimers = new Map<string, ReturnType<typeof setTimeout>>();
 function followUp(calId: string): void {
@@ -156,24 +165,39 @@ sync.setEventHandler((calendarId, eventJson) => {
           lastServeLog.set(calendarId, now);
           await serveLog(calendarId); return;
         }
-        if (msg.t === "fp") {
+        // Only a ROUND-OPENING fp is throttled per peer: sub-range fps are a live exchange's next
+        // step, and dropping them stalled every multi-round catch-up.
+        const root = isRoot(msg);
+        if (root) {
           const k = calendarId + "|" + String(msg.from);
           if (now - (lastFpAnswer.get(k) || 0) < 10000) return;
           lastFpAnswer.set(k, now);
         }
-        sstat.noteCatchup(calendarId); // a reconciliation exchange is live for this calendar
         const step = respond(await store.getLog(calendarId), msg, deviceId);
+        if (root) {
+          // A peer's round that matches our log speaks for us this interval; one that differs
+          // means somebody is behind, so rounds get frequent again (loam-sync Pacer).
+          if (step.replies.length || step.serve.length) paceOf(calendarId).heardDifferent(msg, now);
+          else paceOf(calendarId).heardSame();
+        }
+        if (!step.replies.length && !step.serve.length) return; // addressed to someone else / in sync
+        sstat.noteCatchup(calendarId); // a reconciliation exchange is live for this calendar
+        const serveIds = new Set(recentOf(served, calendarId).fresh(step.serve.map((ev) => ev.id), now));
         for (const ev of step.serve)
-          await sync.sendEvent(calendarId, JSON.stringify(eventToJson(ev))).catch(() => {});
+          if (serveIds.has(ev.id)) await sync.sendEvent(calendarId, JSON.stringify(eventToJson(ev))).catch(() => {});
         for (const r of step.replies) {
-          if (r.t === "need" && Array.isArray(r.ids)) { sstat.noteNeed(calendarId, r.ids.length); followUp(calendarId); } // events WE still lack
+          if (r.t === "need" && Array.isArray(r.ids)) {
+            r.ids = recentOf(asked, calendarId).fresh(r.ids, now); // another peer's answer is already on its way
+            if (!r.ids.length) continue;
+            sstat.noteNeed(calendarId, r.ids.length); followUp(calendarId); // events WE still lack
+          }
           await sync.sendEvent(calendarId, JSON.stringify(eventToJson(await mkEvent(ET.SYNC_REQ, r)))).catch(() => {});
         }
         return;
       }
       (await ensureClock()).receive(e.hlc); // advance past the ingested cause
       const isNew = await store.appendEvent(calendarId, e); // idempotent (dedup by id)
-      if (isNew) { sstat.noteRecv(calendarId); notifyChange(); followUp(calendarId); } // one deficit event fulfilled; keep going
+      if (isNew) { sstat.noteRecv(calendarId); paceOf(calendarId).changed(Date.now()); notifyChange(); }
     } catch {
       /* malformed event — ignore */
     }
@@ -322,6 +346,7 @@ export async function createCalendar(
 export async function deleteCalendar(calId: string): Promise<void> {
   await store.removeCalendar(calId);
   await sync.leaveCalendar(calId);
+  paces.delete(calId); asked.delete(calId); served.delete(calId); nonEmpty.delete(calId);
   notifyChange();
 }
 
@@ -639,6 +664,7 @@ async function joinInBackground(link: string, inv: NonNullable<ReturnType<typeof
     }
     snapshotHeadStart.delete(inv.calendarId);
     D((await sendSyncReq(inv.calendarId, true)) ? "sync request sent" : "sync request NOT sent (send failed)");
+    paceOf(inv.calendarId).reset(Date.now()); // just joined: rounds are frequent until converged
     if (snap) await snap;
   } catch (e) {
     D(`join failed: ${String(e).slice(0, 120)}`);
@@ -674,25 +700,52 @@ export async function setSharedNode(on: boolean): Promise<void> {
 }
 
 /** Bring sync up on every shared calendar we hold a key for. */
-// ── periodic, foreground-gated self-reconcile ────────────────────────────────
-// The startup ladder (askAll at 0/9/24s, pull at 2/12s) only covers the mesh warm-up;
-// after it the phone goes silent, so a peer's event authored LATER isn't pulled until
-// something re-triggers (pre-fix, a desktop restart). Rather than lean on peers pushing,
-// the phone asks for what it's missing on its own: re-send the bounded RBSR fingerprint
-// (sendSyncReq — ~1KB, zero follow-up when already converged) + re-pull the fleet store.
-// Gated on AppState "active" so it costs no battery/data in the background, and fires an
-// immediate reconcile the moment the app is foregrounded (when the user is actually looking).
-const RECONCILE_MS = 45000;
+// ── paced, foreground-gated self-reconcile ───────────────────────────────────
+// The phone asks for what it's missing on its own instead of leaning on peers pushing: each keyed
+// calendar's Pacer (loam-sync ADR 0021, Trickle) decides when to publish the bounded RBSR root
+// fingerprint (~1KB, zero follow-up when converged). A 5 s tick asks every Pacer; rounds come
+// every 7.5–15 s right after a start/join/foreground/change, then back off to one per 10 min
+// (1 min while a calendar is empty), and a round is skipped when a peer already said the same.
+// The fleet store is re-pulled on its own slower clock. Gated on AppState "active" so it costs no
+// battery/data in the background; foregrounding catches up at once and resets the pace.
+const PACE_TICK_MS = 5000;
+const STORE_PULL_MS = 45_000; // store queries cost no RLN budget; same cadence as the old reconcile
 let reconcileTimer: ReturnType<typeof setInterval> | null = null;
 let appStateSub: { remove: () => void } | null = null;
+let lastStorePull = 0;
+let tickBusy = false;
+const nonEmpty = new Set<string>(); // calendars known to hold events (a log never shrinks back to empty)
+async function paceTick(): Promise<void> {
+  if (AppState.currentState !== "active" || tickBusy) return; // idle in background
+  tickBusy = true;
+  try {
+    const now = Date.now();
+    for (const r of await store.getRegistry()) {
+      if (!r.key) continue;
+      const p = paceOf(r.id);
+      // Reading a log means parsing all of it, so only calendars not yet known to hold events are read.
+      if (!nonEmpty.has(r.id) && (await store.getLog(r.id)).length) nonEmpty.add(r.id);
+      const empty = !nonEmpty.has(r.id);
+      if (p.due(now, empty)) sendSyncReq(r.id).catch(() => {});
+    }
+    if (now - lastStorePull >= STORE_PULL_MS) { lastStorePull = now; sync.storeSync().catch(() => {}); }
+  } finally { tickBusy = false; }
+}
+// Start/foreground: one round now for every calendar, and frequent rounds until converged.
 async function reconcileAll(): Promise<void> {
-  if (AppState.currentState !== "active") return; // idle in background
-  for (const r of await store.getRegistry()) if (r.key) sendSyncReq(r.id).catch(() => {});
+  if (AppState.currentState !== "active") return;
+  const now = Date.now();
+  for (const r of await store.getRegistry()) {
+    if (!r.key) continue;
+    paceOf(r.id).reset(now);
+    sendSyncReq(r.id).catch(() => {});
+  }
+  lastStorePull = now;
   sync.storeSync().catch(() => {});
 }
 function ensurePeriodicReconcile(): void {
   if (reconcileTimer) return; // idempotent — startSyncing runs again on every join
-  reconcileTimer = setInterval(() => { reconcileAll().catch(() => {}); }, RECONCILE_MS);
+  reconcileTimer = setInterval(() => { paceTick().catch(() => {}); }, PACE_TICK_MS);
   // Foregrounding is the highest-value moment to catch up (the user is watching) — do it at once.
   appStateSub = AppState.addEventListener("change", (s) => { if (s === "active") reconcileAll().catch(() => {}); });
 }
@@ -709,20 +762,17 @@ export async function startSyncing(shared?: boolean, onStatus?: (s: string) => v
     shared: useShared,
     onStatus,
   });
-  // Catch-up: ask peers to re-serve each calendar's log. Retried a few times to beat a
-  // still-forming mesh (a dropped first SYNC_REQ otherwise = no history). qaku pattern.
-  const askAll = () => { for (const c of regs.filter((r) => r.key)) sendSyncReq(c.id).catch(() => {}); };
-  askAll();
-  setTimeout(askAll, 9000);
-  setTimeout(askAll, 24000);
+  // Catch-up: one paced round per calendar now (a dropped first request is covered by the Pacer's
+  // early rounds — no fixed 0/9/24 s ladder, which cost 3 publishes per calendar under RLN).
+  const now = Date.now();
+  for (const c of regs.filter((r) => r.key)) { paceOf(c.id).reset(now); sendSyncReq(c.id).catch(() => {}); }
   // Reliable history: pull every joined calendar's log straight from the fleet store. SYNC_REQ
   // only re-serves from a LIVE peer (which a phone often can't reach — "joined but no history"),
-  // whereas the store always has it. Retried once the mesh + store peers are reachable.
-  const pull = () => { sync.storeSync().catch(() => {}); };
+  // whereas the store always has it. Retried once the mesh + store peers are reachable; after that
+  // the pace tick re-pulls every 45 s.
+  const pull = () => { lastStorePull = Date.now(); sync.storeSync().catch(() => {}); };
   setTimeout(pull, 2000);
   setTimeout(pull, 12000);
-  // After the warm-up ladder, keep reconciling on our own (foreground-gated) so late peer
-  // events arrive without relying on a peer to push or on an app restart.
   ensurePeriodicReconcile();
   scheduleClaims(); // resume invite claims left pending by a previous run
 }
